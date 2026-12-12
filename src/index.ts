@@ -14,7 +14,7 @@
 // is TAKE in take mode).
 
 import { randomUUID } from 'node:crypto';
-import { defineModule, type Ctx, type KeySetParams } from '@rcs/module-sdk';
+import { defineModule, type Ctx, type KeySetParams, type RackObject } from '@rcs/module-sdk';
 import { VideohubClient } from './client.js';
 import { DEFAULT_PORT, emptyRouter, type RouterState } from './protocol.js';
 
@@ -93,8 +93,22 @@ interface Runtime {
   armed: number | null;
   view: View;
   ctx: C;
+  rack: RackMemory;
 }
 let rt: Runtime | null = null;
+
+/** What the rack lights remember about the router (see syncRack). */
+interface RackMemory {
+  /** The router as last read. The client starts afresh on every reconnect, and the label must not change then. */
+  seen: RouterState;
+  /** null until the first read ends, either way. */
+  link: Link | null;
+  timer?: NodeJS.Timeout;
+  /** The list last sent, as JSON. The host starts with none. */
+  sent: string;
+  /** A failed set was logged: stay quiet until one works again. */
+  warned: boolean;
+}
 
 const ADDRESS_RE = /^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/;
 
@@ -142,6 +156,13 @@ function connect(ctx: C, force = false): void {
   old?.stop();
   rt.client = null;
   rt.armed = null;
+  if (old?.host !== address || old?.port !== port) {
+    // Another router (or none): forget the last one and take it off the rack lights.
+    clearTimeout(rt.rack.timer);
+    rt.rack.seen = emptyRouter();
+    rt.rack.link = null;
+    syncRack(ctx);
+  }
   if (!address) {
     void ctx.status('disconnected', 'Set the router address in Setup');
     void draw(ctx);
@@ -153,10 +174,12 @@ function connect(ctx: C, force = false): void {
     if (rt?.client !== client) return;
     void ctx.status(connection, text);
     void draw(ctx);
+    syncRack(ctx);
   });
   client.on('change', (r) => {
     if (rt?.client !== client) return;
     void clampSelection(ctx, r).then(() => draw(ctx));
+    syncRack(ctx);
   });
   client.start();
 }
@@ -168,6 +191,61 @@ async function clampSelection(ctx: C, r: RouterState): Promise<void> {
   if ((r.outputs && selDest >= r.outputs) || srcPage >= pages) {
     await ctx.state.patch({ selDest: r.outputs && selDest >= r.outputs ? 0 : selDest, srcPage: srcPage >= pages ? 0 : srcPage });
   }
+}
+
+// ---- rack lights -------------------------------------------------------------------------------
+
+/** How long a dropped connection shows as a warning while the client retries, before it turns critical. */
+const RACK_GRACE_MS = 10_000;
+
+/** up: read and connected. retrying: dropped a moment ago. down: connecting failed, or dropped longer ago. */
+export type Link = 'up' | 'retrying' | 'down';
+
+/**
+ * The router as a rack object: nothing without an address or before the first read ends. The id is the configured
+ * address, not the router's Unique ID, so the operator's placement shows red when the router is down at start too.
+ */
+export function rackObjects(address: string, r: Pick<RouterState, 'name' | 'model' | 'present'>, link: Link | null): RackObject[] {
+  if (!address || !link) return [];
+  const status =
+    link === 'down' || r.present === 'false' ? 'critical' : link === 'retrying' || r.present === 'needs_update' ? 'warning' : 'good';
+  return [{ id: `videohub-${address}`.slice(0, 64), label: short(r.name || r.model || 'Videohub', 40), status }];
+}
+
+/** Brings the rack lights up to date with the client, sending the list only when it changed. */
+function syncRack(ctx: C): void {
+  if (!rt) return;
+  const k = rt.rack;
+  const client = rt.client;
+  if (client?.ready) {
+    k.seen = { ...client.router };
+    k.link = 'up';
+  } else if (k.link === 'up') {
+    k.link = 'retrying';
+    clearTimeout(k.timer);
+    k.timer = setTimeout(() => {
+      if (rt?.rack !== k || k.link !== 'retrying') return;
+      k.link = 'down';
+      syncRack(ctx);
+    }, RACK_GRACE_MS);
+  } else if (!k.link && client?.connection === 'disconnected') {
+    k.link = 'down'; // the first connect failed
+  }
+  const list = rackObjects(cfg(ctx).address, k.seen, k.link);
+  const json = JSON.stringify(list);
+  if (json === k.sent) return;
+  k.sent = json;
+  // Controllers before 0.27.0 have no ctx.rack. A refused list is not sent again until it changes.
+  void ctx.rack?.set(list).then(
+    () => {
+      k.warned = false;
+    },
+    (e) => {
+      if (k.warned) return;
+      k.warned = true;
+      void ctx.log('warning', `Rack lights not updated: ${(e as Error).message}`).catch(() => {});
+    }
+  );
 }
 
 // ---- drawing -----------------------------------------------------------------------------------
@@ -395,7 +473,7 @@ export default defineModule<State, Config>({
 
   async start(ctx) {
     rt?.client?.stop();
-    rt = { client: null, armed: null, view: 'routes', ctx };
+    rt = { client: null, armed: null, view: 'routes', ctx, rack: { seen: emptyRouter(), link: null, sent: '[]', warned: false } };
     await ctx.state.init({ selDest: 0, srcPage: 0, salvos: [] });
     await ctx.strip.set([
       { id: 'routes', label: 'Routes', icon: 'assets/routes.svg' },
@@ -410,6 +488,7 @@ export default defineModule<State, Config>({
   stop() {
     rt?.client?.removeAllListeners();
     rt?.client?.stop();
+    clearTimeout(rt?.rack.timer);
     rt = null;
   },
 
