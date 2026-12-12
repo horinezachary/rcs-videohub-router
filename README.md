@@ -18,6 +18,8 @@ Videohub Ethernet protocol on TCP port 9990.
   go. Recalling asks first on screen and needs a held key on the Stream Deck.
 - **Labels**: shown on the panel (on a 16:9 touchscreen, in columns so every port shows), renamed in the web view.
   Labels live on the router.
+- **Rack lights** (controller 0.27.0): the router shows on the unit's LED tape as good, warning (firmware update
+  or just dropped) or critical (unreachable, or no router attached).
 
 ## The router is the source of truth
 

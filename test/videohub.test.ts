@@ -1,7 +1,7 @@
 import { startTestModule, type TestModule } from '@rcs/module-sdk/testing';
 import { afterEach, describe, expect, it } from 'vitest';
 import { VideohubClient } from '../src/client.js';
-import mod, { KEY, type Config, type State } from '../src/index.js';
+import mod, { KEY, rackObjects, type Config, type State } from '../src/index.js';
 import { MockVideohub } from '../src/mock.js';
 import { applyBlock, BlockReader, emptyRouter } from '../src/protocol.js';
 
@@ -251,5 +251,58 @@ describe('module', () => {
     const m = sim!.uiMessages.at(-1)!;
     expect(m.clientId).toBe('web-1');
     expect(m.message.router.inputLabels).toHaveLength(12);
+  });
+});
+
+describe('rack lights', () => {
+  const hubInfo = { name: 'Studio Hub', model: 'Smart Videohub 12x12', present: 'true' as const };
+
+  it('reports the router by its address once it has been read, and nothing before or without an address', () => {
+    expect(rackObjects('10.0.0.5', hubInfo, null)).toEqual([]);
+    expect(rackObjects('', hubInfo, 'up')).toEqual([]);
+    expect(rackObjects('10.0.0.5', hubInfo, 'up')).toEqual([{ id: 'videohub-10.0.0.5', label: 'Studio Hub', status: 'good' }]);
+    expect(rackObjects('10.0.0.5', { ...hubInfo, present: null }, 'up')[0]?.status).toBe('good');
+  });
+
+  it('warns on a firmware update or a fresh drop, and is critical when gone or with no router attached', () => {
+    expect(rackObjects('10.0.0.5', { ...hubInfo, present: 'needs_update' }, 'up')[0]?.status).toBe('warning');
+    expect(rackObjects('10.0.0.5', hubInfo, 'retrying')[0]?.status).toBe('warning');
+    expect(rackObjects('10.0.0.5', hubInfo, 'down')[0]?.status).toBe('critical');
+    expect(rackObjects('10.0.0.5', { ...hubInfo, present: 'false' }, 'up')[0]?.status).toBe('critical');
+    expect(rackObjects('10.0.0.5', { ...hubInfo, present: 'false' }, 'retrying')[0]?.status).toBe('critical');
+  });
+
+  it('falls back to the model for the label, and keeps the id and label in bounds', () => {
+    const blank = { name: null, model: null, present: null };
+    expect(rackObjects('10.0.0.5', blank, 'down')).toEqual([{ id: 'videohub-10.0.0.5', label: 'Videohub', status: 'critical' }]);
+    expect(rackObjects('10.0.0.5', { ...blank, name: '', model: 'Smart Videohub 40x40' }, 'up')[0]?.label).toBe('Smart Videohub 40x40');
+    const [o] = rackObjects('a'.repeat(100), { ...blank, name: 'N'.repeat(50) }, 'up');
+    expect(o?.id).toHaveLength(64);
+    expect(o?.label).toHaveLength(40);
+    expect(o).not.toHaveProperty('units');
+  });
+
+  it('sends the router to the fake controller, warns while it reconnects, and clears it with the address', async () => {
+    const port = await startHub();
+    await startModule(port);
+    await until(() => sim!.rack.length > 0);
+    expect(sim!.rack).toEqual([{ id: 'videohub-127.0.0.1', label: 'Mock Videohub', status: 'good' }]);
+    hub!.dropClients();
+    await until(() => sim!.rack[0]?.status === 'warning');
+    expect(sim!.rack[0]?.id).toBe('videohub-127.0.0.1');
+    await until(() => sim!.rack[0]?.status === 'good');
+    await sim!.sendUi({ type: 'config', config: { address: '' } });
+    await until(() => sim!.rack.length === 0);
+    expect(sim!.logs.filter((l) => l.level === 'warning')).toEqual([]);
+    expect(hub!.commands).toEqual([]);
+  });
+
+  it('is critical by address when the router cannot be reached', async () => {
+    const port = await startHub();
+    await hub!.close();
+    hub = null;
+    sim = await startTestModule(mod, { config: { address: '127.0.0.1', port, takeMode: false } });
+    await until(() => sim!.rack.length > 0);
+    expect(sim!.rack).toEqual([{ id: 'videohub-127.0.0.1', label: 'Videohub', status: 'critical' }]);
   });
 });
